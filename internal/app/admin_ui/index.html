@@ -1166,6 +1166,12 @@ const RT_GROUPS = [
         hint: '每 6 小时从 /app 页面抓一次最新版本号，抓到就用抓到的。抓不到或格式不对就继续用上面钉的值' },
       { k: 'web_channel', label: '新协议（processSession）', type: 'bool',
         hint: '对话改走网页新版用的 processSession（WebChannel）接口，而不是老的 StreamGenerate。后端是同一个，只换传输方式；老接口目前仍正常，老接口出问题时再打开。多轮续接仍走老接口；扩展思考在新协议上暂时不生效（回报普通档）。默认关' },
+      { k: 'graphql_api', label: 'GraphQL 协议（executeGraphqlStream，实验）', type: 'bool',
+        hint: '开：已登录账号的文本与纯文本附件请求改走新版 Gemini 网页端的 GraphQL WebChannel（executeGraphqlStream），支持单轮与服务端多轮续接，内联上限放宽至 100 万字节；模型校验、思考档与模型降级链照常生效。注意：Google 在该端点会进行 BotGuard 校验，未携带 BotGuard 凭证时延迟较高、扩展思考档容易在 ROUTED 后超时；日常使用建议保持关闭并继续使用 processSession（web_channel）。默认关' },
+      { k: 'graphql_first_text_sec', label: 'GraphQL 首字超时（秒）', type: 'int', min: 0, max: 600,
+        hint: '仅 GraphQL 协议生效：发出 prompt 后超过该秒数仍无正文或思考输出，就判瞬时挂起重试并短时避让当前账号（30–180s），而不是干等到总超时。0=关闭，默认 45' },
+      { k: 'graphql_hedge_sec', label: 'GraphQL 首字竞速对冲（秒）', type: 'int', min: 0, max: 600,
+        hint: '仅 GraphQL 协议生效：首条请求超过 N 秒仍未产出任何内容时，并发起第二条全新会话，先出内容者胜出并立即取消另一条。确定性降级/配额/鉴权错误不会重复对冲。0=关闭（默认）' },
     ],
   },
   {
@@ -2741,6 +2747,15 @@ const I18N_EN = {
   '新协议（processSession）': 'New protocol (processSession)',
   '对话改走网页新版用的 processSession（WebChannel）接口，而不是老的 StreamGenerate。后端是同一个，只换传输方式；老接口目前仍正常，老接口出问题时再打开。多轮续接仍走老接口；扩展思考在新协议上暂时不生效（回报普通档）。默认关':
     'Sends chats through processSession (WebChannel), the interface the current web app uses, instead of the legacy StreamGenerate. Same backend, different transport. The legacy interface still works; turn this on if it breaks. Multi-turn resume still uses the legacy interface, and extended thinking does not take effect on the new protocol yet (the normal tier is reported). Off by default',
+  'GraphQL 协议（executeGraphqlStream，实验）': 'GraphQL protocol (executeGraphqlStream, experimental)',
+  '开：已登录账号的文本与纯文本附件请求改走新版 Gemini 网页端的 GraphQL WebChannel（executeGraphqlStream），支持单轮与服务端多轮续接，内联上限放宽至 100 万字节；模型校验、思考档与模型降级链照常生效。注意：Google 在该端点会进行 BotGuard 校验，未携带 BotGuard 凭证时延迟较高、扩展思考档容易在 ROUTED 后超时；日常使用建议保持关闭并继续使用 processSession（web_channel）。默认关':
+    'On: signed-in text and plain-text attachment requests use the current Gemini web app GraphQL WebChannel (executeGraphqlStream), supporting single-turn and server-side multi-turn with a 1,000,000-byte inline limit; strict model check, thinking tiers, and model fallbacks work as usual. Note: Google applies BotGuard attestation checks on this endpoint, so without BotGuard tokens latency is higher and extended thinking turns may stall after ROUTED; for daily use, keeping this off and using processSession (web_channel) is recommended. Off by default',
+  'GraphQL 首字超时（秒）': 'GraphQL first-output timeout (s)',
+  '仅 GraphQL 协议生效：发出 prompt 后超过该秒数仍无正文或思考输出，就判瞬时挂起重试并短时避让当前账号（30–180s），而不是干等到总超时。0=关闭，默认 45':
+    'GraphQL only: if neither text nor reasoning arrives within this many seconds after sending the prompt, treat the turn as transiently stalled, retry, and briefly back off this account (30–180s) instead of waiting for the full request timeout. 0 = disabled, default 45',
+  'GraphQL 首字竞速对冲（秒）': 'GraphQL first-output hedge (s)',
+  '仅 GraphQL 协议生效：首条请求超过 N 秒仍未产出任何内容时，并发起第二条全新会话，先出内容者胜出并立即取消另一条。确定性降级/配额/鉴权错误不会重复对冲。0=关闭（默认）':
+    'GraphQL only: if the first attempt produces no output within N seconds, start a second parallel session; whichever produces output first wins and the other is canceled immediately. Deterministic downgrade, quota, or auth errors are not hedged. 0 = disabled (default)',
   '代理连续失败 5 次后歇多久再放回池子。实测被拦的出口 106-121 分钟自恢复，默认 120；0=不恢复，要去代理池页面手动重置':
     'How long a proxy rests before returning to the pool after 5 consecutive failures. Blocked egresses were measured to self-recover in 106-121 minutes, so the default is 120. 0 = no auto-recovery, reset manually on the Proxy Pool page',
   '关：直接返回 429，本机 IP 不会暴露给上游（默认）。开：可用性优先，但上游会看到本机真实出口':

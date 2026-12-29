@@ -647,7 +647,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		acct = a
 	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
 		// 匿名优先也不走匿名：正文超过匿名的上限，只有付费号读得下
-		a, s, err := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
+		a, s, err := pickAccountForModel(mc, gqSkipStalledIfOn(skipFreeAccountsFor(prompt, exclude), mc.HexID))
 		if err != nil {
 			return &StreamResult{}, err
 		}
@@ -861,7 +861,27 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 		noteAccountTier(cookieID, tier)
 	}
-	needCtxFile, limitErr := routePrompt(prompt, rtCfg().MaxPromptBytes, cookieStr != "", tier)
+	var needCtxFile bool
+	var limitErr error
+	if rtCfg().GraphQLAPI && mc.Tool == 0 && cookieStr != "" && len(pending) == 0 {
+		// GraphQL 内联安全上限约 100 万字节；超过 100 万且付费号有上下文余量时转 message.txt 走 query.attachments。
+		if !largeContextTier(tier) {
+			if e := freeContextError(prompt, true, tier); e != nil {
+				limitErr = e
+			} else if len(prompt) > gqInlineMaxBytes {
+				limitErr = &PromptTooLongError{Kind: limitInlineMax, Bytes: len(prompt), Budget: gqInlineMaxBytes, HasCookie: true, Tier: tier}
+			}
+		} else {
+			if n := contextTokens(prompt); n > paidContextTokens {
+				limitErr = &PromptTooLongError{Kind: limitPaidContext, Bytes: len(prompt), Tokens: n, Budget: paidContextTokens, HasCookie: true, Tier: tier}
+			} else if len(prompt) > gqInlineMaxBytes {
+				needCtxFile = true
+				budget = gqInlineMaxBytes
+			}
+		}
+	} else {
+		needCtxFile, limitErr = routePrompt(prompt, rtCfg().MaxPromptBytes, cookieStr != "", tier)
+	}
 	if limitErr != nil {
 		return attrib(limitErr)
 	}
@@ -1096,6 +1116,24 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 
 	// 新协议（#43）：同一个 inner，只换传输层；返回的 raw 已包成老格式，下面的判断原样适用。
 	useWC := rtCfg().WebChannel
+	// GraphQL WebChannel（executeGraphqlStream）：登录账号的纯文本及纯文本附件请求走它。
+	useGQ := rtCfg().GraphQLAPI && mc.Tool == 0 && cookieStr != "" && prompt != "" && allTextFiles(files)
+	gqP := gqTurnParams{
+		HexID: mc.HexID, Mode: mode, ThinkLevel: gqThinkLevel(tw),
+		Smart: false,
+		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser, ProxyURL: proxyURL,
+		Prompt: prompt, AccountID: cookieID,
+	}
+	for _, f := range files {
+		mt := f.Mime
+		if mt == "" {
+			mt = "text/plain"
+		}
+		gqP.Attachments = append(gqP.Attachments, gqAttachment{
+			Name: f.Name,
+			Blob: gqBlob{FileType: "FILE_TYPE_TEXT", MimeType: mt, BlobID: f.Ref, CacheKey: uuid.NewString()},
+		})
+	}
 	wcReq := wcRequest{
 		Inner: wcInnerWithoutPrompt(inner), Prompt: prompt,
 		HexID: mc.HexID, Mode: mode, Think: mc.thinkWire(),
@@ -1107,7 +1145,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		var ttfb int64
 		var setCookie []string
 		var err error
-		if useWC {
+		if useGQ {
+			gqP.Cookie = cookieStr
+			gqP.AccountID = cookieID
+			statusCode, raw, ttfb, setCookie, err = doGraphQLRequest(gqP, lineCB)
+		} else if useWC {
 			wcReq.Cookie = cookieStr
 			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(wcReq, proxyURL, lineCB)
 		} else {
@@ -1130,9 +1172,14 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		if err != nil {
 			lastErr = err
-			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
-			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
+			// 出错话术、空闲超时及上游模型自身超时不是出口故障，不记代理健康度；
+			// GraphQL 路径仅将网络层连接错误（EOF/reset/dial/TLS）记入代理健康度。
+			if useGQ {
+				if pickedOK && gqErrBlamesExit(err) {
+					recordProxyResult(picked.ID, false, err.Error())
+				}
+			} else if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) &&
+				!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errUpstreamTimeout) {
 				recordProxyResult(picked.ID, false, err.Error())
 			}
 			// 已经往客户端吐过内容就不能重试，否则会重复（思考链也算吐过）。
@@ -1166,9 +1213,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 					continue
 				}
 			}
-			// WebChannel 下行返回 gRPC status 8（RESOURCE_EXHAUSTED）：这是当前账号在该模型上的
+			// WebChannel / GraphQL 下行返回 gRPC status 8（RESOURCE_EXHAUSTED）：当前账号在该模型上的
 			// 硬配额耗尽，不是代理或网络故障——立刻跳过同号重试，交由上层冷却当前号并换下一个健康账号。
-			if statusCode == 429 && useWC && cookieID > 0 && strings.HasPrefix(string(raw), "processSession status 8:") {
+			if statusCode == 429 && (useWC || useGQ) && cookieID > 0 && strings.HasPrefix(string(raw), "processSession status 8:") {
 				res, _ := attrib(nil)
 				res.TotalMs = time.Since(t0).Milliseconds()
 				res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
@@ -1183,7 +1230,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				}
 			}
 			// 前端发布新版本后旧 bl= 可能回 405（或非 XSRF 的 400）：同步重抓 /app 的 cfb2h 再试一次。
-			if !useWC && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
+			if !useWC && !useGQ && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
 				blRetried = true
 				oldBL := currentBL(proxyURL)
 				newBL := refreshBLSync(proxyURL)
@@ -1196,7 +1243,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
 			lastStatus = statusCode
-			if pickedOK {
+			if pickedOK && !useGQ {
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
@@ -1236,9 +1283,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				break
 			}
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
-			if pickedOK {
+			if pickedOK && !useGQ {
 				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
-				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。
+				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。GraphQL 空正文是模型侧行为，不记出口。
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
@@ -2033,4 +2080,16 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 	res.ResponseText = truncate(text, 200)
 	res.Diagnostic = "调用成功。延迟 / 内容见上面字段。"
 	return res
+}
+
+func allTextFiles(files []fileRef) bool {
+	for _, f := range files {
+		if f.Kind != 3 && f.Kind != 0 {
+			return false
+		}
+		if f.Mime != "" && !strings.HasPrefix(f.Mime, "text/") && !strings.Contains(f.Mime, "json") {
+			return false
+		}
+	}
+	return true
 }

@@ -69,6 +69,13 @@ type RuntimeConfig struct {
 	ImageUpscale bool `json:"image_upscale"`
 	// 新协议（#43）：对话走 processSession，见 webchannel.go。默认 false。
 	WebChannel bool `json:"web_channel"`
+	// GraphQL WebChannel 协议（executeGraphqlStream）：文本/文本附件请求走新版网页 GraphQL subscription，
+	// 同步支持单轮与服务端多轮续接。默认 false。见 graphql_api.go。
+	GraphQLAPI bool `json:"graphql_api"`
+	// GraphQL 首字看门狗超时（秒），0 = 关闭，默认 45。
+	GraphQLFirstTextSec int `json:"graphql_first_text_sec"`
+	// GraphQL 首字竞速对冲（秒），0 = 关闭（默认）。
+	GraphQLHedgeSec int `json:"graphql_hedge_sec"`
 	// FirefoxFingerprint 实验开关（#40 之上）：开 → 强制 Firefox/Zen 指纹（TLS Firefox_147 +
 	// Firefox UA + 去 Sec-CH-UA）；关 → 用 Impersonate（默认 Chrome）。直连才是完整 Firefox
 	// 指纹，走代理时 TLS 仍是 Go 标准库的。默认 false。见 isFirefoxProfile / effectiveImpersonate。
@@ -141,6 +148,9 @@ func initRuntimeConfig() {
 		TemporaryChat:          cfg.TemporaryChat,
 		ImageUpscale:           cfg.ImageUpscale,
 		WebChannel:             cfg.WebChannel,
+		GraphQLAPI:             cfg.GraphQLAPI,
+		GraphQLFirstTextSec:    cfg.GraphQLFirstTextSec,
+		GraphQLHedgeSec:        cfg.GraphQLHedgeSec,
 		FirefoxFingerprint:     cfg.FirefoxFingerprint,
 		StrictModel:            cfg.StrictModel,
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
@@ -216,6 +226,8 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"strict_model_cooldown_min", c.StrictModelCooldownMin, 0, 10080},
 		{"stream_keepalive_sec", c.StreamKeepaliveSec, 0, 300},
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
+		{"graphql_first_text_sec", c.GraphQLFirstTextSec, 0, 600},
+		{"graphql_hedge_sec", c.GraphQLHedgeSec, 0, 600},
 	} {
 		if r.v < r.min || r.v > r.max {
 			return fmt.Errorf("%s=%d 超出允许范围 [%d, %d]", r.name, r.v, r.min, r.max)

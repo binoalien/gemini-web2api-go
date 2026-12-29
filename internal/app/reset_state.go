@@ -27,11 +27,14 @@ func resetRuntimeState() map[string]int {
 	accountBlocked = map[int64]accountBlockEntry{}
 	accountBlockMu.Unlock()
 
+	graphqlStallCount := clearGraphQLState()
+
 	return map[string]int{
 		"ratelimit_slots":        slotCount,
 		"strict_model_cooldowns": downgradeCount,
 		"quota_cooldowns":        quotaCount,
 		"blocked_accounts":       blockedCount,
+		"graphql_stalls":         graphqlStallCount,
 	}
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -541,8 +542,33 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	var lastErr error
 	xsrfRetried := false
 	blRetried := false
+	// GraphQL WebChannel（登录号、非媒体工具）：单轮与多轮续接共用，见 graphql_api.go。
+	useGQ := rtCfg().GraphQLAPI && mc.Tool == 0 && conv.isLogin && conv.cookie != "" && prompt != ""
+	gqP := gqTurnParams{
+		HexID: mc.HexID, Mode: mode, ThinkLevel: gqThinkLevel(tw),
+		Smart: false,
+		Cookie: conv.cookie, SAPISID: conv.sapisid, AuthUser: conv.authuser, ProxyURL: proxyURL,
+		Prompt: prompt, TurnIdx: conv.turn + 1, AccountID: conv.accountID,
+	}
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
-		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+		var statusCode int
+		var raw []byte
+		var ttfb int64
+		var setCookie []string
+		var err error
+		if useGQ {
+			convID, fpVer := "", ""
+			if conv.turn > 0 && gqIsKnownConv(conv.cid) {
+				convID, fpVer = conv.cid, conv.tok26
+			}
+			gqP.Cookie = conv.cookie
+			gqP.ConvID, gqP.FpVer = convID, fpVer
+			gqP.TurnIdx = conv.turn + 1
+			gqP.AccountID = conv.accountID
+			statusCode, raw, ttfb, setCookie, err = doGraphQLRequest(gqP, lineCB)
+		} else {
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+		}
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if conv.accountID > 0 {
 				if _, updated, wrote := mergeAccountSetCookies(conv.accountID, setCookie, conv.cookie, cookieGen, true); wrote {
@@ -562,7 +588,20 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
 		}
-		if err == nil && statusCode == 400 && isXSRFError(string(raw)) && conv.cookie != "" && !xsrfRetried && tracker.emitted == "" && rtracker.emitted == "" {
+		if err == nil && statusCode == 429 && useGQ && conv.accountID > 0 && strings.HasPrefix(string(raw), "processSession status 8:") {
+			requested := mc.Upstream
+			if requested == "" {
+				requested = "model"
+			}
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
+				TotalMs: time.Since(t0).Milliseconds(),
+				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, &ModelDowngradedError{
+				Requested: requested,
+				Reason:    truncate(string(raw), 200),
+				AccountID: conv.accountID,
+			}
+		}
+		if !useGQ && err == nil && statusCode == 400 && isXSRFError(string(raw)) && conv.cookie != "" && !xsrfRetried && tracker.emitted == "" && rtracker.emitted == "" {
 			xsrfRetried = true
 			invalidateXSRF(conv.cookie)
 			if tok, xerr := getXSRF(conv.cookie, conv.authuser, proxyURL); xerr == nil && tok != "" {
@@ -572,7 +611,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				continue
 			}
 		}
-		if err == nil && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
+		if !useGQ && err == nil && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
 			blRetried = true
 			oldBL := currentBL(proxyURL)
 			if newBL := refreshBLSync(proxyURL); newBL != "" && newBL != oldBL {
@@ -596,8 +635,14 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			} else {
 				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
 			}
-			// 出错话术和流式空闲超时跟出口无关，不记进代理健康度
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
+			// 出错话术、空闲超时和模型自身超时跟出口无关，不记进代理健康度；
+			// GraphQL 路径仅在真实网络层连接失败时记入代理健康度。
+			if useGQ {
+				if pickedOK && gqErrBlamesExit(err) {
+					recordProxyResult(p.ID, false, lastErr.Error())
+				}
+			} else if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) &&
+				!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errUpstreamTimeout) {
 				recordProxyResult(p.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
@@ -713,13 +758,13 @@ func callGeminiConvOnce(messages []map[string]interface{}, mc ModelConfig,
 		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
 	}
 	// 多轮首轮正文超过内联上限时，若有登录号则回退单轮路径以启用上下文附件上传（兼容大上下文 coding agent）。
-	if len(prompt) > promptInlineMaxBytes {
+	if im := effectiveInlineMax(); len(prompt) > im {
 		if fresh && hasCookie() {
-			logf("[conv] 首轮正文 %d 字节超过内联上限，回退单轮路径以启用上下文附件上传", len(prompt))
+			logf("[conv] 首轮正文 %d 字节超过内联上限（%d），回退单轮路径以启用上下文附件上传", len(prompt), im)
 			return callGeminiOnce(prompt, latestUserMessage(messages), mc, tools, nil, onDelta, onReasoning)
 		}
 		return "", nil, &StreamResult{}, &PromptTooLongError{
-			Kind: limitInlineMax, Bytes: len(prompt), Budget: promptInlineMaxBytes, HasCookie: hasCookie()}
+			Kind: limitInlineMax, Bytes: len(prompt), Budget: im, HasCookie: hasCookie()}
 	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、
@@ -735,7 +780,7 @@ func callGeminiConvOnce(messages []map[string]interface{}, mc ModelConfig,
 			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
 			// last_used_at，调了不用等于白占一轮。
 			if !anonFirstEligible(mc, false) || tokensExceed(prompt, freeContextTokens) {
-				a, _, perr := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
+				a, _, perr := pickAccountForModel(mc, gqSkipStalledIfOn(skipFreeAccountsFor(prompt, exclude), mc.HexID))
 				if perr != nil {
 					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
 					var unusable *convAccountUnusableError

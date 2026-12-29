@@ -40,10 +40,12 @@ type xsrfFlight struct {
 var errMissingXSRFToken = errors.New("no SNlM0e in page (cookie expired or not signed in)")
 
 type xsrfEntry struct {
-	token   string
-	pushID  string // 上传文件用的 Push-ID 头
-	pctx    string // 上传文件用的 X-Client-Pctx 头
-	fetched time.Time
+	token       string
+	pushID      string // 上传文件用的 Push-ID 头
+	pctx        string // 上传文件用的 X-Client-Pctx 头
+	serverToken string // 页面 WIZ 里的 PI9WOb（X-Server-Token），GraphQL WebChannel 复用
+	apiKey      string // 页面 WIZ 里的 d2zJAe（X-Goog-Api-Key），GraphQL WebChannel 复用
+	fetched     time.Time
 	// refreshing：后台提前刷新已经在跑，别再起第二个。
 	refreshing bool
 }
@@ -127,6 +129,7 @@ func invalidateXSRF(cookie string) {
 		delete(xsrfFlights, "upload:"+k)
 	}
 	xsrfMu.Unlock()
+	invalidateGraphQLTokens(cookie)
 }
 
 // sharedXSRFError 包住「等别的请求那次 /app 抓取」拿到的错误。只有真去抓的那个请求
@@ -355,6 +358,12 @@ func fetchPageTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, e
 	}
 	if p := pctxRe.FindSubmatch(body); p != nil {
 		e.pctx = string(p[1])
+	}
+	if st := extractWCServerToken(body); st != "" {
+		e.serverToken = st
+	}
+	if m := wcKeyRe.FindSubmatch(body); m != nil {
+		e.apiKey = string(m[1])
 	}
 	return e, nil
 }

@@ -89,6 +89,7 @@ func clearAccountDowngrades(accountID int64) {
 		}
 	}
 	downgradeMu.Unlock()
+	gqClearAccountStalls(accountID)
 }
 
 // WebChannel status 8（RESOURCE_EXHAUSTED）在查不到精确桶重置时间时的默认冷却时长。
