@@ -2,6 +2,37 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.39.0
+
+### 新增
+
+- **Admin 账号额度概览页（参考 @yonglanws）**：新增侧边栏「额度」页与 Cookie 池快捷入口，实时调用 `/admin/api/quota`（`jSf9Qc`）展示每个启用账号的 5 小时滚动窗口、每周上限、重置倒计时、档位徽章（含 Workspace）及额外积分，不消耗对话额度。
+- **模型降级链 `model_fallbacks`（参考 @yonglanws）**：在 `strict_model` 判定全池降级或配额冷却时，可按 `模型=降级模型`（如 `gemini-4-neon=gemini-4-helium`）自动重发，并保留对应的思考档后缀（`-thinking` / `-thinking-low` / `-thinking-medium` / `-thinking-high`）；支持配置校验、启动裁剪与面板设置。
+- **工具调用输出计费与多轮缓存命中上报（参考 @hanminggui）**：
+  - 将工具调用（函数名与 JSON 参数）纳入 `output_tokens` / `completion_tokens` / `candidatesTokenCount` 及请求明细统计。
+  - 在 `multi_turn` 续接命中时向 OpenAI Chat（`prompt_tokens_details.cached_tokens`）、OpenAI Responses（`input_tokens_details.cached_tokens`）与 Gemini 原生接口（`cachedContentTokenCount`）上报估算缓存命中 token，并提供运行时开关 `report_cached_tokens` 与比例系数 `cached_tokens_scale`。
+- **MCP 工具增强（upstream `#203` + @Ireseey）**：
+  - 为全部 5 个 MCP 工具补齐标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。
+  - `generate_image` 新增原生 `aspect_ratio`（`1:1`/`16:9`/`9:16`/`4:3`/`3:4`）与 `resolution`（`1K`/`2K`）选项，`generate_music` 新增 `vocal_mode`（`instrumental`/`vocals`）。
+  - `web_search` 新增可选 `model` 参数（允许按次指定文本模型，自动拦截未知、已下线或媒体模型）。
+- **大工具 Schema 自动压缩与工具调用归一化（upstream `#202`，感谢 @hongkongkiwi）**：
+  - 当传入 4 个以上工具且定义超过 10KB 时，自动压缩 JSON Schema 样板字段（保留参数名、类型、联合类型、枚举、嵌套结构与必填标记）。
+  - 支持 `developer` 角色；当同时存在本地可执行工具时过滤无参内置伪搜索工具（保留命名空间 MCP 工具及带参数定义的可调用 `web_search`）。
+  - 兼容 `<tool_call>...</tool_call>` XML 标签与 `DeferExecuteTool` 包装解包。
+- **代理批量导入与加权轮询（upstream `#211`，感谢 @hongkongkiwi）**：新增 `POST /admin/api/proxies/bulk`，代理池路由按权重（`[1, 100]`）加权轮询。
+
+### 修复
+
+- **修复 `tool_call` JSON 字符串内未转义双引号（upstream `#194`，感谢 @binho3399）**：引入统一 O(N) `toolJSONScanner` 状态机与增量流式 `toolFenceGate`，精准修复 HTML/JSX/Markdown 参数中的裸双引号与内层代码块围栏，避免大文件写入解析失败与流式漏字。
+- **多轮续接保留工具锚定与 `tool_choice`（upstream `#183` / `#184`，感谢 @hanminggui）**：`multi_turn` 续接轮不再重发完整工具定义，但保留精简 `tool_call` 通道锚定与 `required` / 指定函数约束。
+- **多轮自愈、同会话 Cookie 同步与 WebChannel 并发安全（upstream `#189` / `#190` / `#213` + @yonglanws）**：
+  - `multi_turn` 首轮绑定账号代理，避免保活回落直连；续接响应通过 `mergeAccountSetCookies` 串行写回，遇到 XSRF 400 或过期 `bl` 400/405 单次自愈；首轮正文超内联上限时自动回退单轮附件上传路径；空闲超时不再误扣代理健康度。
+  - 同浏览器会话（相同 `SAPISID + __Secure-1PSID`）的多账号共享轮转结果且每轮保活去重一次，避免互相顶掉 `__Secure-1PSIDTS`。
+  - `cookieKey` 改为按稳定账号身份计算（避免每次票据轮转导致 XSRF/档位缓存失效增长，且不合并无身份匿名 Cookie）；删号时同步清理降级与硬配额冷却；WebChannel 响应 Cookie 改用锁保护快照返回，消除数据竞争。
+- **代理安全加固与防直连泄漏（upstream `#211`，感谢 @hongkongkiwi）**：严格校验代理 URL 与端口；Admin API 与错误日志脱敏代理密码；无效代理 URL 失败关闭（不再静默回落直连）；代理客户端超时/EOF 自动驱逐并限制缓存上限；保活、额度查询、远端抓图与面板测试均遵循 `fallback_direct`。
+- **管理端安全修复（upstream `#215`，感谢 @hongkongkiwi）**：`/admin/api/logout` 强制 `POST` 与同源 Origin/Referer 校验并设置 `HttpOnly`/`SameSite=Lax`；面板报错渲染补齐 `escapeHtml` 防 XSS。
+- **HTTP UTF-8、MCP 错误保护与视频故障转移（upstream `#158` / `#196` / `#197`，感谢 @hongkongkiwi / @xx8897）**：JSON 响应统一附带 `charset=utf-8`；MCP 错误响应补齐 CORS 头并截断过长上游文本回复；生图回退避免重复拼接 `Generate an image:` 前缀；视频任务遇上游失败回复自动切换下一个健康账号。
+
 ## 4.38.0
 
 ### 新增
