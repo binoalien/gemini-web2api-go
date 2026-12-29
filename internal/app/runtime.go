@@ -91,6 +91,10 @@ type RuntimeConfig struct {
 	// ImageFallbackModels：gemini-image 上游回出错话术、重试用完时，按顺序改用这些文本模型
 	// 出图（#134），逗号分隔。只在付费号上换，空 = 不换（默认）。见 image_fallback.go。
 	ImageFallbackModels string `json:"image_fallback_models"`
+	// ModelFallbacks：逗号分隔的「模型=降级模型」对，如 gemini-4-neon=gemini-4-helium。
+	// strict_model 判定请求的模型全池被降级（*ModelDowngradedError）时，自动改用降级模型
+	// 重发。空 = 不降级（默认）。见 model_fallback.go。
+	ModelFallbacks string `json:"model_fallbacks"`
 	// ReportCachedTokens：是否在 usage/usageMetadata 中上报多轮续接产生的缓存命中 token。
 	// 关闭则彻底省略 cached_tokens / cachedContentTokenCount 字段。默认 true。
 	ReportCachedTokens bool `json:"report_cached_tokens"`
@@ -143,17 +147,20 @@ func initRuntimeConfig() {
 		StreamKeepaliveSec:     cfg.StreamKeepaliveSec,
 		StreamIdleTimeoutSec:   cfg.StreamIdleTimeoutSec,
 		ImageFallbackModels:    cfg.ImageFallbackModels,
+		ModelFallbacks:         cfg.ModelFallbacks,
 		ReportCachedTokens:     cfg.ReportCachedTokens,
 		CachedTokensScale:      cfg.CachedTokensScale,
 	}
 	replaceRetiredDefault(&base)
 	pruneImageFallbackModels(&base)
+	pruneModelFallbacks(&base)
 	if raw := kvGet(runtimeConfigKey); raw != "" {
 		saved := base
 		if err := json.Unmarshal([]byte(raw), &saved); err == nil {
 			// 先换掉已下线的默认模型再校验：不然校验失败会把整份面板配置一起丢掉。
 			replaceRetiredDefault(&saved)
 			pruneImageFallbackModels(&saved)
+			pruneModelFallbacks(&saved)
 			if err := validateRuntimeConfig(saved); err == nil {
 				base = saved
 			} else {
@@ -224,6 +231,9 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		return fmt.Errorf("gemini_bl 不能为空")
 	}
 	if err := validateImageFallbackModels(c.ImageFallbackModels); err != nil {
+		return err
+	}
+	if err := validateModelFallbacks(c.ModelFallbacks); err != nil {
 		return err
 	}
 	if math.IsNaN(c.CachedTokensScale) || math.IsInf(c.CachedTokensScale, 0) || c.CachedTokensScale < 0 || c.CachedTokensScale > 1 {

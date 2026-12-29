@@ -80,6 +80,10 @@ type Config struct {
 	// gemini-image 上游出错（出错话术、重试用完）时按顺序改用的文本模型，逗号分隔（#134）。
 	// 空 = 不换（默认）。见 image_fallback.go。
 	ImageFallbackModels string `json:"image_fallback_models"`
+	// 模型降级链：逗号分隔的「模型=降级模型」对，如 gemini-4-neon=gemini-4-helium。
+	// strict_model 判定请求的模型全池被降级（额度用完）时，自动改用降级模型重发。
+	// 空 = 不降级（默认）。见 model_fallback.go。
+	ModelFallbacks string `json:"model_fallbacks"`
 	// 缓存上报开关：开启后在多轮续接命中时向客户端上报 cached_tokens / cachedContentTokenCount；
 	// 关闭则彻底不上报任何缓存命中字段。默认 true。
 	ReportCachedTokens bool `json:"report_cached_tokens"`
