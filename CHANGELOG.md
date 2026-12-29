@@ -2,6 +2,32 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.38.0
+
+### 新增
+
+- **Gemini Helium 完整支持与思考档位映射**（参考 upstream `#186` / `#199` / `hanminggui` / `magpie-gemini-web#145`）：
+  - 新增显式模型 ID `gemini-helium`、`gemini-helium-thinking`、`gemini-4-helium`、`gemini-4-helium-thinking`，支持 Low / Medium / High 思考强度映射。
+  - 将 `4 Helium` / `Helium` 设为 `4 Hydrogen` 及旧版 Flash 路由的合法上游别名，适配 Google 2026-12-18 起的原地更名（`#187`）。
+- **管理员运行态一键重置（`POST /admin/api/reset-state`，upstream `#164`，感谢 @hongkongkiwi）**：支持在不重启服务的情况下清空内存中的限流窗口、严格模型/配额冷却及账号临时隔离状态（不改动数据库与账号配置）。
+- **账号状态细粒度分类与 1061 自动隔离换号（upstream `#204`，感谢 @hongkongkiwi）**：
+  - 区分 `/app` 重定向中的账号停用（`account_suspended`）、隐私同意页（`consent_required`）、地区或服务受限（`gemini_unavailable`，含 `accounts.google.com/info/servicerestricted`）、出口受限（`exit_blocked`）与登录失效（`login_required`）。
+  - 遇到 `BardErrorInfo 1061`（`#193`）或不可用重定向时自动临时隔离该账号并立即切换到池中健康账号。
+- **新增 GitHub Actions CI 工作流（`.github/workflows/ci.yml`）**，并将面板更新检查指向 `binoalien/gemini-web2api-go`。
+
+### 修复
+
+- **`strict_model` 兼容省略整数代际前缀的上游模型名（upstream `#176` / `#181`）**：上游回报 `Neon` / `Neon High` / `Carbon High` / `Helium High` 等无整数前缀显示名时不再误判为降级；小数版本号（`3.1 Pro`、`3.6 Flash`）与跨档位降级仍严格拦截。
+- **付费号 Helium Thinking 静默回落至 `3.5 Flash-Lite`（`magpie-gemini-web#145`）**：`applyNoHangSlots()` 中付费登录号在 `mode == 1 || mode == 6` 的思考档也补发 `inner[49] = 40`，恢复回报 `Helium High`。
+- **降级冷却按思考档隔离**：冷却键改为 `(accountID, upstream, thinkWire)`，避免思考档降级连坐同一路由的非思考模型。
+- **WebChannel `processSession status 8`（`RESOURCE_EXHAUSTED`）自动换号与协议加固（含 upstream `#201`）**：
+  - 将 gRPC `status 8` 映射为 HTTP `429` 并触发独立配额冷却与健康账号故障转移（即使关闭 `strict_model` 亦生效），不再向客户端返回 `502` 或误伤代理健康度。
+  - WebChannel 请求补发 `X-Server-Token`（`PI9W0b`）及扩展头，遇到 4xx 立即作废缓存配置；老协议遇 400/405 自动同步刷新过期 `bl`。
+- **Cookie 并发写回竞态修复（感谢 @HCCFish）**：通过 `accountCookieMu` 串行化 `Set-Cookie` 合并并记录代际与旧 `__Secure-1PSIDTS`，避免长请求或定时同步用旧快照覆盖刚轮转的新凭证。
+- **直连 `tls-client` 休眠唤醒后半开连接驱逐（upstream `#182` / `#209`，感谢 @hongkongkiwi）**：超时/EOF/HTTP2 断连时立即淘汰缓存连接并关闭空闲连接，避免连续十余分钟 502。
+- **语言无关的页面与令牌解析（upstream `#174`，感谢 @hongkongkiwi）**：请求 `/app` 与 `Referer` 统一强制 `hl=en`，正则兼容空白字符。
+- **本地安全加固**：SQLite 目录/文件权限收紧至 `0700`/`0600`；无 `admin_token` 模式严格拒绝带反代头或非环回来源请求；Cookie 导入过滤常见密码管理器域名。
+
 ## 4.37.0
 
 ### 新增
