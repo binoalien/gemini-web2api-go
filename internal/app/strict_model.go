@@ -72,6 +72,25 @@ var quotaResetFn = accountQuotaReset
 // 冷却到重置时间之后再多等一会，免得刚好卡在重置那一秒又被降级。
 const quotaResetMargin = time.Minute
 
+// clearAccountDowngrades 清理被删账号在内存里的降级与硬配额冷却记录。
+func clearAccountDowngrades(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	downgradeMu.Lock()
+	for k := range downgradeUntil {
+		if k.accountID == accountID {
+			delete(downgradeUntil, k)
+		}
+	}
+	for k := range quotaCooldownUntil {
+		if k.accountID == accountID {
+			delete(quotaCooldownUntil, k)
+		}
+	}
+	downgradeMu.Unlock()
+}
+
 // WebChannel status 8（RESOURCE_EXHAUSTED）在查不到精确桶重置时间时的默认冷却时长。
 const hardQuotaCooldownFallback = 30 * time.Minute
 

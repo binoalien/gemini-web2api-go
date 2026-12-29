@@ -201,6 +201,11 @@ func accountDelete(id int64) error {
 	delete(accountSupersededTS, id)
 	accountCookieMu.Unlock()
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err == nil {
+		clearCheckDead(id)
+		clearAccountDowngrades(id)
+		clearAccountBlocked(id)
+	}
 	return err
 }
 
@@ -961,6 +966,45 @@ func updateAccountCookie(id int64, cookie string) {
 	}
 	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id); err == nil {
 		accountCookieGen[id]++
+		propagateSessionCookieLocked(id, cookie, true, "")
+	}
+}
+
+// propagateSessionCookieLocked 把刷新后的 cookie 同步给同一浏览器会话的其它账号行
+// （调用方须已持有 accountCookieMu）。
+//
+// 同一个浏览器里登了多个 Google 号时（账号序号 /u/N 区分），这些行共用同一串 cookie，
+// __Secure-1PSIDTS 是会话级的：任何一行轮转成功后旧票就作废，别的行还拿着旧票，
+// 下一次保活 / 请求就是 401。所以刷新结果要写回同会话（SAPISID + __Secure-1PSID 相同）
+// 的所有行，否则多号共用一个浏览器会话时只有一个号能续命。
+func propagateSessionCookieLocked(sourceID int64, cookie string, bumpGen bool, oldTS string) {
+	ident := cookieIdentity(cookie)
+	if ident == "" || ident == "|" {
+		return
+	}
+	rows, err := getDB().Query(`SELECT id, cookie FROM accounts WHERE id<>?`, sourceID)
+	if err != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var c string
+		if rows.Scan(&id, &c) != nil {
+			continue
+		}
+		if cookieIdentity(c) == ident && c != cookie {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id); err == nil && bumpGen {
+			accountCookieGen[id]++
+			if oldTS != "" {
+				noteSupersededPSIDTSLocked(id, oldTS)
+			}
+		}
 	}
 }
 
@@ -1001,6 +1045,7 @@ func mergeAccountSetCookies(id int64, setCookie []string, baseCookie string, bas
 	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, merged, id); err != nil {
 		return cur, cur, false
 	}
+	var supersededTS string
 	if !checkStale {
 		accountCookieGen[id]++
 		newTS := cookieValue(merged, "__Secure-1PSIDTS")
@@ -1009,12 +1054,17 @@ func mergeAccountSetCookies(id int64, setCookie []string, baseCookie string, bas
 		if newTS != "" {
 			if curTS != "" && curTS != newTS {
 				noteSupersededPSIDTSLocked(id, curTS)
+				supersededTS = curTS
 			}
 			if baseTS != "" && baseTS != newTS {
 				noteSupersededPSIDTSLocked(id, baseTS)
+				if supersededTS == "" {
+					supersededTS = baseTS
+				}
 			}
 		}
 	}
+	propagateSessionCookieLocked(id, merged, !checkStale, supersededTS)
 	return cur, merged, true
 }
 
