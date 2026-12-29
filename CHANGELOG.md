@@ -2,6 +2,23 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.40.0
+
+### 新增
+
+- **实验性 GraphQL WebChannel 传输层（`executeGraphqlStream`，参考 @yonglanws，默认关闭）**：
+  - 新增 `graphql_api`、`graphql_first_text_sec`（默认 `45`，`0` 真正关闭）与 `graphql_hedge_sec`（默认 `0` 关闭）运行时配置及中英文 Admin UI 选项。
+  - 支持已登录账号的纯文本及纯文本附件请求、单轮与 `multi_turn` 服务端续接（`conversationContinuationIdentifiers` / `fpHistoryVersion`），并将内联正文上限放宽至 100 万字节（付费号超限自动转 `message.txt` 走 `query.attachments`）。
+  - 复用 `getTLSClient`（直连真实浏览器 TLS 指纹）与新建的 fail-closed 长轮询代理客户端 `getStdlibStreamClient`（校验代理 URL、无固定 `Client.Timeout`、超时/EOF 自动驱逐连接池并随代理变更清理）；所有连接层错误脱敏查询串中的凭证。
+  - 复用既有 `wrb.fr` 解析器、严格模型校验、`model_fallbacks`、gRPC `status 8`（`RESOURCE_EXHAUSTED`）配额换号、`HCCFish` 串行 `Set-Cookie` 合并以及 `POST /admin/api/reset-state`（同步清理 `graphql_stalls`）。
+  - 支持 `GEMINI_GRAPHQL_PQID` 环境变量覆盖 GraphQL persisted query ID；内置流式出错话术前缀缓冲与即时拦截，避免「I seem to be encountering an error…」泄漏给客户端。
+  - 刻意不包含任何 BotGuard 反机器人旁路/无头浏览器 Sidecar；实测未携带 BotGuard 凭证时该端点在标准档延迟较高、扩展思考档易在 `ROUTED` 后停滞，因此默认关闭，日常仍推荐使用 `web_channel`（`processSession`）。
+
+### 修复
+
+- **修复 `X-Server-Token` 页面字段名拼写（`PI9WOb`）**：实测 `https://gemini.google.com/app?hl=en` 页面 WIZ 键为字母 `O` 的 `PI9WOb`（而非数字 `0` 的 `PI9W0b`）；`webchannel.go` 与 `xsrf.go` 统一使用 `PI9W[O0]b` 并共享同一次 `/app` 页面抓取缓存，同时在 `invalidateXSRF` 时同步失效 GraphQL 令牌缓存。
+- **精细化代理健康度归因**：GraphQL 路径仅在真实网络层连接错误（EOF / reset / dial / TLS）时扣减代理健康度；传统路径亦不再将上游模型自身超时（`context.DeadlineExceeded` / `errUpstreamTimeout`）误判为代理故障。
+
 ## 4.39.0
 
 ### 新增
