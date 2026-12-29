@@ -54,6 +54,14 @@ func TestAppPageRedirectClassification(t *testing.T) {
 			wantBlamesCk: true,
 		},
 		{
+			name:         "accounts servicerestricted",
+			status:       302,
+			loc:          "https://accounts.google.com/info/servicerestricted?continue=https://gemini.google.com/app",
+			cookie:       cookieWithOSID,
+			wantKind:     appPageBlockUnavailable,
+			wantBlamesCk: true,
+		},
+		{
 			name:           "sorry exit block",
 			status:         302,
 			loc:            "https://www.google.com/sorry/index?continue=https://gemini.google.com/app",

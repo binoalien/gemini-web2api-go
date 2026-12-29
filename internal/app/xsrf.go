@@ -399,7 +399,8 @@ func classifyAppPageRedirect(status int, loc string) appPageBlockKind {
 		strings.HasPrefix(lower, "gemini.google.com/unsupported"),
 		strings.HasPrefix(lower, "gemini.google.com/app/unavailable"),
 		strings.HasPrefix(lower, "gemini.google.com/faq"),
-		strings.HasPrefix(lower, "gds.google.com"):
+		strings.HasPrefix(lower, "gds.google.com"),
+		(strings.HasPrefix(lower, "accounts.google.com") && strings.Contains(lower, "/servicerestricted")):
 		return appPageBlockUnavailable
 	case strings.HasPrefix(lower, "accounts.google.com"):
 		return appPageBlockLogin
