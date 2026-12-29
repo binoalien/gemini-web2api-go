@@ -369,6 +369,72 @@ func getStdlibClient(proxyURL string) *http.Client {
 	return c
 }
 
+// getStdlibStreamClient returns a proxied http.Client with no overall Client.Timeout
+// or ResponseHeaderTimeout, intended for WebChannel long-poll GET streams whose
+// lifetime is governed by the request context. It shares validation, fail-closed
+// behavior, auto-reset eviction, and cache bounds with getStdlibClient.
+func getStdlibStreamClient(proxyURL string) *http.Client {
+	key := fmt.Sprintf("%s|stream", proxyURL)
+	if cached, ok := stdlibClientCache.Load(key); ok {
+		return cached.(*http.Client)
+	}
+	if err := validateProxyURL(proxyURL); err != nil {
+		return &http.Client{
+			Transport: errRoundTripper{err: fmt.Errorf("invalid proxy URL (%s): %w", maskProxyURL(proxyURL), err)},
+		}
+	}
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return &http.Client{
+			Transport: errRoundTripper{err: fmt.Errorf("invalid proxy URL (%s): %w", maskProxyURL(proxyURL), err)},
+		}
+	}
+	t := &http.Transport{
+		Proxy: http.ProxyURL(u),
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 20 * time.Second,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     120 * time.Second,
+		DisableCompression:  false,
+		ForceAttemptHTTP2:   false,
+	}
+	rt := &autoResetStdlibTransport{
+		base:     t,
+		key:      key,
+		proxyURL: proxyURL,
+	}
+	c := &http.Client{
+		Transport: rt,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	rt.client = c
+	stdlibClientCacheMu.Lock()
+	if cached, ok := stdlibClientCache.Load(key); ok {
+		stdlibClientCacheMu.Unlock()
+		return cached.(*http.Client)
+	}
+	if stdlibClientCount >= maxStdlibClientCacheEntries {
+		stdlibClientCache.Range(func(k, v any) bool {
+			stdlibClientCache.Delete(k)
+			if old, ok := v.(*http.Client); ok {
+				old.CloseIdleConnections()
+			}
+			return true
+		})
+		stdlibClientCount = 0
+	}
+	stdlibClientCache.Store(key, c)
+	stdlibClientCount++
+	stdlibClientCacheMu.Unlock()
+	return c
+}
+
 // loadCookie reads the cookie file (Netscape one-line format or JSON).
 // loadCookie 返回 (cookie 串, SAPISID)。只有旁路探测在用 —— 正式请求那条路
 // 在 streamGenerate 里自己挑号，因为它还要挨个换号和绑定出口。

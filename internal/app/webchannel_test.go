@@ -114,8 +114,11 @@ func TestWCHTTPHeadersAuth(t *testing.T) {
 			t.Errorf("缺 %q: %q", want, withTok)
 		}
 	}
+	if tok := extractWCServerToken([]byte(`"PI9WOb":"live-tok\u003d\u003d"`)); tok != "live-tok==" {
+		t.Errorf("extractWCServerToken(PI9WOb) = %q, want live-tok==", tok)
+	}
 	if tok := extractWCServerToken([]byte(`"PI9W0b":"abc\u003d\u003d"`)); tok != "abc==" {
-		t.Errorf("extractWCServerToken = %q, want abc==", tok)
+		t.Errorf("extractWCServerToken(PI9W0b) = %q, want abc==", tok)
 	}
 }
 

@@ -100,10 +100,10 @@ func (e *wcStatusError) httpStatus() int {
 
 // --- API key ---
 
-// 页面 WIZ 里的 d2zJAe（API key）与 PI9W0b（X-Server-Token）。跟登录态无关，全局缓存一份。
+// 页面 WIZ 里的 d2zJAe（API key）与 PI9WOb（X-Server-Token）。跟登录态无关，全局缓存一份。
 var (
 	wcKeyRe         = regexp.MustCompile(`"d2zJAe"\s*:\s*"(AIza[0-9A-Za-z_-]{35})"`)
-	wcServerTokenRe = regexp.MustCompile(`"PI9W0b"\s*:\s*("(?:[^"\\]|\\.)*")`)
+	wcServerTokenRe = regexp.MustCompile(`"PI9W[O0]b"\s*:\s*("(?:[^"\\]|\\.)*")`)
 )
 
 const wcKeyTTL = 6 * time.Hour
