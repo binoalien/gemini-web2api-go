@@ -57,7 +57,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
 	waitUntil := func(id int64) time.Time {
 		for i := 0; i < 100; i++ {
 			downgradeMu.Lock()
-			u := downgradeUntil[downgradeKey{id, neon.Upstream}]
+			u := downgradeUntil[downgradeKey{id, neon.Upstream, neon.thinkWire()}]
 			downgradeMu.Unlock()
 			if u.Equal(reset.Add(quotaResetMargin)) {
 				return u
@@ -66,7 +66,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
 		}
 		downgradeMu.Lock()
 		defer downgradeMu.Unlock()
-		return downgradeUntil[downgradeKey{id, neon.Upstream}]
+		return downgradeUntil[downgradeKey{id, neon.Upstream, neon.thinkWire()}]
 	}
 	if u := waitUntil(11); !u.Equal(reset.Add(quotaResetMargin)) {
 		t.Fatalf("用完时应冷却到 %v，得到 %v", reset.Add(quotaResetMargin), u)
@@ -79,7 +79,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
 	<-done2
 	time.Sleep(10 * time.Millisecond)
 	downgradeMu.Lock()
-	u := downgradeUntil[downgradeKey{12, neon.Upstream}]
+	u := downgradeUntil[downgradeKey{12, neon.Upstream, neon.thinkWire()}]
 	downgradeMu.Unlock()
 	if d := u.Sub(before); d < 299*time.Minute || d > 301*time.Minute {
 		t.Fatalf("没用完应维持 300 分钟，得到 %v", d)

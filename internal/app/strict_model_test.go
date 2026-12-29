@@ -75,6 +75,15 @@ func TestPickAccountForModelSkipsCooling(t *testing.T) {
 	if _, skip, _ := pickAccountForModel(flash, nil); skip[a1] {
 		t.Fatal("冷却只针对被降级的那一档，a1 在 3.6 Flash 上应照常可用")
 	}
+	// 思考档与非思考档的冷却独立：Neon High 冷却不能连坐非思考档 Neon（magpie-gemini-web#145）。
+	heliumPlain, heliumThink := Models["gemini-helium"], Models["gemini-helium-thinking"]
+	markDowngraded(a1, heliumThink)
+	if cooling, _ := coolingAccounts(heliumPlain); cooling[a1] {
+		t.Fatal("思考档冷却不应连坐同路由的非思考档")
+	}
+	if cooling, _ := coolingAccounts(Models["gemini-4-helium-thinking"]); !cooling[a1] {
+		t.Fatal("同路由同思考档的别名应共用思考档冷却桶")
+	}
 
 	markDowngraded(a2, argon)
 	_, _, err := pickAccountForModel(argon, nil)
@@ -165,19 +174,38 @@ func TestModelDowngraded(t *testing.T) {
 		{"gemini-4-neon-thinking", "4 Neon High", false},
 		{"gemini-4-neon", "3.5 Flash-Lite", true},
 		{"gemini-4-neon", "4 Hydrogen", true},
-		// #176（2026-12-18 实测）：上游省掉代际前缀，回报 "Neon" / "Neon High"
+		// #176 / #186 / #187（2026-12-18 实测）：上游省略整数代际前缀，且 4 Hydrogen 更名为 Helium
 		{"gemini-4-neon", "Neon", false},
 		{"gemini-4-neon-thinking", "Neon High", false},
 		{"gemini-3.1-pro", "Neon", false},
 		{"gemini-3.1-pro-thinking", "Neon High", false},
 		{"gemini-4-carbon", "Carbon High", false},
 		{"gemini-4-hydrogen", "Hydrogen", false},
-		// 去掉前缀后仍要断在词边界、仍要认出别的档位
+		{"gemini-4-hydrogen", "Helium", false},
+		{"gemini-4-hydrogen", "4 Helium", false},
+		{"gemini-4-hydrogen-thinking", "Helium High", false},
+		{"gemini-3.6-flash", "Helium", false},
+		{"gemini-3.6-flash-thinking", "Helium High", false},
+		{"gemini-3.8-flash", "Helium", false},
+		{"gemini-3.7-flash-thinking", "Helium High", false},
+		{"gemini-helium", "Helium", false},
+		{"gemini-helium", "4 Helium", false},
+		{"gemini-helium-thinking", "Helium High", false},
+		{"gemini-helium-thinking", "4 Helium High", false},
+		{"gemini-4-helium", "Helium", false},
+		{"gemini-4-helium-thinking", "Helium High", false},
+		// 去掉前缀后仍要断在词边界、仍要认出别的档位或显式不同代际
+		{"gemini-4-neon", "5 Neon", true},
 		{"gemini-4-neon", "Neonate", true},
 		{"gemini-4-neon", "Helium", true},
 		{"gemini-4-neon", "Hydrogen", true},
 		{"gemini-4-hydrogen", "Neon High", true},
 		{"gemini-4-carbon", "Neon", true},
+		{"gemini-helium", "4 Hydrogen", true},
+		{"gemini-helium", "3.8 Flash", true},
+		{"gemini-helium", "3.5 Flash-Lite", true},
+		{"gemini-helium-thinking", "3.5 Flash-Lite", true},
+		{"gemini-helium", "HeliumX", true},
 		// 带小数点的版本号不放宽："Pro" / "Flash" 不能当成 3.1 Pro / 3.6 Flash
 		{"gemini-3.1-pro", "Pro", true},
 		{"gemini-3.6-flash", "Flash", true},

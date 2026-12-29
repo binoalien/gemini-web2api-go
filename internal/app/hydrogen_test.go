@@ -85,3 +85,61 @@ func TestHydrogenCookieGateAndModelLists(t *testing.T) {
 		})
 	}
 }
+
+func TestHeliumRoutingAndCookieGate(t *testing.T) {
+	for _, signedIn := range []bool{false, true} {
+		label := "anonymous"
+		if signedIn {
+			label = "signed-in"
+		}
+		t.Run(label, func(t *testing.T) {
+			if signedIn {
+				withPoolCookie(t)
+			}
+			for _, tc := range []struct {
+				name       string
+				think      int
+				wantHeader string
+			}{
+				{"gemini-helium", 1, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAQ=="},
+				{"gemini-helium-thinking", 2, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAg=="},
+				{"gemini-4-helium", 1, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAQ=="},
+				{"gemini-4-helium-thinking", 2, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAg=="},
+			} {
+				name, mc, err := resolveModel(tc.name)
+				if !signedIn {
+					if err == nil || !strings.Contains(err.Error(), "cookie") {
+						t.Fatalf("%s: anonymous selection must explain cookie requirement, got %v", tc.name, err)
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("%s: %v", tc.name, err)
+					}
+					if name != tc.name || mc.HexID != hexHydrogen4 || mc.Mode != 1 || mc.thinkWire() != tc.think || mc.Upstream != "Helium" {
+						t.Fatalf("unexpected Helium route: name=%s config=%+v", name, mc)
+					}
+					if got := wcModelHeaderBin(mc.HexID, mc.Mode, mc.thinkWire()); got != tc.wantHeader {
+						t.Errorf("%s WebChannel header = %s, want %s", tc.name, got, tc.wantHeader)
+					}
+				}
+				for _, endpoint := range []struct {
+					path   string
+					handle http.HandlerFunc
+					entry  string
+				}{
+					{"/v1/models", handleModels, `"id":"` + tc.name + `"`},
+					{"/v1beta/models", handleGeminiModels, `"name":"models/` + tc.name + `"`},
+				} {
+					w := httptest.NewRecorder()
+					endpoint.handle(w, httptest.NewRequest(http.MethodGet, endpoint.path, nil))
+					if w.Code != http.StatusOK {
+						t.Fatalf("%s: status %d", endpoint.path, w.Code)
+					}
+					if listed := strings.Contains(w.Body.String(), endpoint.entry); listed != signedIn {
+						t.Errorf("%s lists %s = %v, want %v", endpoint.path, tc.name, listed, signedIn)
+					}
+				}
+			}
+		})
+	}
+}

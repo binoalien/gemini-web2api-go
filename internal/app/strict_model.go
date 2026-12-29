@@ -31,11 +31,24 @@ func (e *ModelDowngradedError) Error() string {
 		"(account quota for this model is likely exhausted; strict_model is on)", e.Requested, e.Reported)
 }
 
-// 被降级的号按（账号, 模型）冷却：额度按档位算，Argon 用完了 Flash 照样能用，
-// 所以不能把整个号停掉。只放内存——重启后每个号最多再被降级一次就重新记上。
+// 被降级的号按（账号, 模型, 思考档）冷却：额度按档位算，Argon 用完了 Flash 照样能用，
+// 思考档被降级也不应连坐同一路由的非思考档（magpie-gemini-web#145）。
+// 只放内存——重启后每个号最多再被降级一次就重新记上。
 type downgradeKey struct {
 	accountID int64
 	model     string // ModelConfig.Upstream
+	thinkWire int    // thinkingNormal / thinkingMedium / thinkingExtended
+}
+
+func (k downgradeKey) displayModel() string {
+	switch k.thinkWire {
+	case thinkingExtended:
+		return k.model + " (thinking)"
+	case thinkingMedium:
+		return k.model + " (medium)"
+	default:
+		return k.model
+	}
 }
 
 var (
@@ -58,7 +71,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 	if accountID == 0 || mins <= 0 {
 		return
 	}
-	key := downgradeKey{accountID, mc.Upstream}
+	key := downgradeKey{accountID, mc.Upstream, mc.thinkWire()}
 	fixed := time.Now().Add(time.Duration(mins) * time.Minute)
 	downgradeMu.Lock()
 	downgradeUntil[key] = fixed
@@ -93,7 +106,7 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 			delete(downgradeUntil, k)
 			continue
 		}
-		if k.model != mc.Upstream {
+		if k.model != mc.Upstream || k.thinkWire != mc.thinkWire() {
 			continue
 		}
 		out[k.accountID] = true
@@ -218,20 +231,36 @@ func modelDowngraded(mc ModelConfig, reported string) bool {
 	return true
 }
 
+// stripLeadingIntGen 去掉单个开头的纯整数代际词（如 "4 neon" → "neon"），
+// 保留带小数点的版本号（"3.1 pro"、"3.6 flash"）和单词名不变。
+func stripLeadingIntGen(folded string) string {
+	first, rest, ok := strings.Cut(folded, " ")
+	if !ok || first == "" || rest == "" || !isAllDigits(first) {
+		return folded
+	}
+	return rest
+}
+
+func wordPrefixMatch(got, want string) bool {
+	return got == want || strings.HasPrefix(got, want+" ")
+}
+
 // modelNameMatches 按整词前缀比较两个已折叠的显示名。
 //
-// 上游有时省掉代号前面的整数代际（#176：请求 4 Neon，思考档回报 "Neon High"、
-// 普通档回报 "Neon"），所以 want 以纯整数词开头时，去掉这个词再比一次。
-// 只去整数："3.1 Pro" 这种带小数点的版本号不放宽，否则 "Pro" 会过宽。
+// 上游有时省掉代号前面的整数代际（#176：请求 4 Neon，回报 "Neon" / "Neon High"），
+// 或配置使用无代际主名（"Helium"）而上游带前缀（"4 Helium High"），
+// 所以允许单侧省略纯整数代际词，但不允许两边显式代际不同（"5 Neon" vs "4 Neon"），
+// 也不放宽带小数点的版本号（"3.1 Pro" 不会匹配 "Pro"）。
 func modelNameMatches(got, want string) bool {
-	if want == "" {
+	if got == "" || want == "" {
 		return false
 	}
-	if got == want || strings.HasPrefix(got, want+" ") {
+	if wordPrefixMatch(got, want) {
 		return true
 	}
-	if gen, rest, ok := strings.Cut(want, " "); ok && rest != "" && isAllDigits(gen) {
-		return got == rest || strings.HasPrefix(got, rest+" ")
+	gb, wb := stripLeadingIntGen(got), stripLeadingIntGen(want)
+	if (gb != got) != (wb != want) {
+		return wordPrefixMatch(gb, wb)
 	}
 	return false
 }
