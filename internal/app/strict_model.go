@@ -12,20 +12,29 @@ import (
 	"time"
 )
 
-// ModelDowngradedError 表示 strict_model 开着时上游把请求静默降级了。
-// 它不是上游故障：同一个号重试只会再降级一次，所以重试循环见到它直接停。
+// ModelDowngradedError 表示 strict_model 开着时上游把请求静默降级了，或 WebChannel
+// 返回了账号级硬配额耗尽（status 8 RESOURCE_EXHAUSTED）。
+// 它不是上游故障：同一个号重试只会再撞一次，所以重试循环见到它直接停并尝试换号。
 type ModelDowngradedError struct {
 	Requested string // 请求模型的显示名（ModelConfig.Upstream）
-	Reported  string // 服务端自报实际用的
-	AccountID int64  // 被降级的号，0 = 匿名
+	Reported  string // 服务端自报实际用的（静默降级场景）
+	Reason    string // 非空表示上游硬配额拒绝（如 processSession status 8）
+	AccountID int64  // 被降级/限额的号，0 = 匿名
 	// RetryAfter 是全池都在冷却时最早那个号解冻还要多久，0 = 不知道。
 	RetryAfter time.Duration
 }
 
 func (e *ModelDowngradedError) Error() string {
+	if e.Reason != "" {
+		if e.RetryAfter > 0 {
+			return fmt.Sprintf("upstream quota exhausted on %s (%s), retry after %s",
+				e.Requested, e.Reason, e.RetryAfter.Round(time.Second))
+		}
+		return fmt.Sprintf("upstream quota exhausted on %s (%s)", e.Requested, e.Reason)
+	}
 	if e.Reported == "" {
-		return fmt.Sprintf("every cookie account was recently downgraded on %s "+
-			"(quota exhausted; strict_model is on), retry after %s", e.Requested, e.RetryAfter.Round(time.Second))
+		return fmt.Sprintf("every cookie account was recently downgraded or quota-exhausted on %s, retry after %s",
+			e.Requested, e.RetryAfter.Round(time.Second))
 	}
 	return fmt.Sprintf("requested %s but upstream answered with %s "+
 		"(account quota for this model is likely exhausted; strict_model is on)", e.Requested, e.Reported)
@@ -52,8 +61,9 @@ func (k downgradeKey) displayModel() string {
 }
 
 var (
-	downgradeMu    sync.Mutex
-	downgradeUntil = map[downgradeKey]time.Time{}
+	downgradeMu        sync.Mutex
+	downgradeUntil     = map[downgradeKey]time.Time{}
+	quotaCooldownUntil = map[downgradeKey]time.Time{}
 )
 
 // quotaResetFn 查账号额度用完后的重置时间，便于测试替换。
@@ -61,6 +71,9 @@ var quotaResetFn = accountQuotaReset
 
 // 冷却到重置时间之后再多等一会，免得刚好卡在重置那一秒又被降级。
 const quotaResetMargin = time.Minute
+
+// WebChannel status 8（RESOURCE_EXHAUSTED）在查不到精确桶重置时间时的默认冷却时长。
+const hardQuotaCooldownFallback = 30 * time.Minute
 
 // markDowngraded 先按 strict_model_cooldown_min 冷却，再异步查一次用量（jSf9Qc）：
 // 有额度桶用完时改成冷却到它的重置时间（5 小时桶可能早于固定值，每周桶可能晚得多）；
@@ -93,44 +106,85 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 	}()
 }
 
-// coolingAccounts 返回正在为 mc 冷却的号，以及其中最早那个还要多久解冻。顺手清掉过期项。
+// markQuotaExhausted 记录 WebChannel status 8（RESOURCE_EXHAUSTED）等硬配额拒绝。
+// 与 strict_model 静默降级区分存放：即使 strict_model 关闭，硬拒绝的账号仍应跳过并换号。
+func markQuotaExhausted(accountID int64, mc ModelConfig) {
+	if accountID == 0 || mc.Upstream == "" {
+		return
+	}
+	key := downgradeKey{accountID, mc.Upstream, mc.thinkWire()}
+	fallback := hardQuotaCooldownFallback
+	if mins := rtCfg().StrictModelCooldownMin; mins > 0 && time.Duration(mins)*time.Minute < fallback {
+		fallback = time.Duration(mins) * time.Minute
+	}
+	fixed := time.Now().Add(fallback)
+	downgradeMu.Lock()
+	quotaCooldownUntil[key] = fixed
+	downgradeMu.Unlock()
+
+	go func() {
+		reset, ok := quotaResetFn(accountID)
+		if !ok {
+			return
+		}
+		until := reset.Add(quotaResetMargin)
+		downgradeMu.Lock()
+		if cur, exists := quotaCooldownUntil[key]; exists && cur.Equal(fixed) {
+			quotaCooldownUntil[key] = until
+		}
+		downgradeMu.Unlock()
+		logf("[quota] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, key.displayModel(), until.Format(time.RFC3339))
+	}()
+}
+
+// coolingAccounts 返回正在为 mc 冷却的号（含降级与硬配额），以及其中最早那个还要多久解冻。
 func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
+	return coolingAccountsFor(mc, true)
+}
+
+func coolingAccountsFor(mc ModelConfig, includeDowngrades bool) (map[int64]bool, time.Duration) {
 	out := map[int64]bool{}
 	var soonest time.Duration
 	now := time.Now()
 	downgradeMu.Lock()
 	defer downgradeMu.Unlock()
-	for k, until := range downgradeUntil {
-		left := until.Sub(now)
-		if left <= 0 {
-			delete(downgradeUntil, k)
-			continue
-		}
-		if k.model != mc.Upstream || k.thinkWire != mc.thinkWire() {
-			continue
-		}
-		out[k.accountID] = true
-		if soonest == 0 || left < soonest {
-			soonest = left
+	collect := func(m map[downgradeKey]time.Time) {
+		for k, until := range m {
+			left := until.Sub(now)
+			if left <= 0 {
+				delete(m, k)
+				continue
+			}
+			if k.model != mc.Upstream || k.thinkWire != mc.thinkWire() {
+				continue
+			}
+			out[k.accountID] = true
+			if soonest == 0 || left < soonest {
+				soonest = left
+			}
 		}
 	}
+	if includeDowngrades {
+		collect(downgradeUntil)
+	}
+	collect(quotaCooldownUntil)
 	return out, soonest
 }
 
-// pickAccountForModel 挑号，跳过 exclude（本次请求里已经被降级过的）和正在为 mc 冷却的号。
+// pickAccountForModel 挑号，跳过 exclude（本次请求里已经被降级或限额的）和正在为 mc 冷却的号。
 // 返回的 skip 是两者合集，换号重取时要接着用它。
 //
 // 池里有号但全被跳过时报 *ModelDowngradedError，而不是返回 nil 让请求退成匿名：
-// 匿名对登录模型同样是降级，那正是开 strict_model 想避免的。
+// 匿名对登录模型同样是降级，那正是开 strict_model / 配额换号想避免的。
 func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
 	skip := map[int64]bool{}
 	for id := range exclude {
 		skip[id] = true
 	}
 	var soonest time.Duration
-	if rtCfg().StrictModel && mc.Upstream != "" {
+	if mc.Upstream != "" {
 		var cooling map[int64]bool
-		cooling, soonest = coolingAccounts(mc)
+		cooling, soonest = coolingAccountsFor(mc, rtCfg().StrictModel)
 		for id := range cooling {
 			skip[id] = true
 		}
@@ -144,7 +198,7 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
 	return nil, skip, nil
 }
 
-// retryOnAnotherAccount 判断一次降级要不要换号重来，要的话先把这个号记进冷却和 exclude。
+// retryOnAnotherAccount 判断一次降级或硬配额拒绝要不要换号重来，要的话先把这个号记进冷却和 exclude。
 // 匿名降级没号可换；已经吐过内容的不能重来（客户端会收到两遍）。
 func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude map[int64]bool) bool {
 	// 免费号读不下这么长的正文（请求没发出去）：换个号，池里可能有付费号。指定了号的不换。
@@ -157,6 +211,12 @@ func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude
 	var mde *ModelDowngradedError
 	if !errors.As(err, &mde) || mde.AccountID == 0 {
 		return false
+	}
+	if mde.Reason != "" {
+		markQuotaExhausted(mde.AccountID, mc)
+		exclude[mde.AccountID] = true
+		logf("[quota] 账号 #%d 在 %s 上触发硬配额拒绝（%s），冷却并换号", mde.AccountID, mde.Requested, mde.Reason)
+		return mc.PinAccountID == 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == ""))
 	}
 	markDowngraded(mde.AccountID, mc)
 	exclude[mde.AccountID] = true

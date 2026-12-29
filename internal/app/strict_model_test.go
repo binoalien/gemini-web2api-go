@@ -52,7 +52,12 @@ func addTestAccount(t *testing.T, label string) int64 {
 }
 
 func resetDowngrades(t *testing.T) {
-	t.Cleanup(func() { downgradeMu.Lock(); downgradeUntil = map[downgradeKey]time.Time{}; downgradeMu.Unlock() })
+	t.Cleanup(func() {
+		downgradeMu.Lock()
+		downgradeUntil = map[downgradeKey]time.Time{}
+		quotaCooldownUntil = map[downgradeKey]time.Time{}
+		downgradeMu.Unlock()
+	})
 }
 
 func TestPickAccountForModelSkipsCooling(t *testing.T) {
@@ -129,6 +134,48 @@ func TestRetryOnAnotherAccountGuards(t *testing.T) {
 	}
 	if retryOnAnotherAccount(&StreamResult{}, errors.New("网络错误"), argon, map[int64]bool{}) {
 		t.Error("非降级错误不归这里管")
+	}
+}
+
+func TestWebChannelStatus8QuotaFailoverEvenWithStrictModelOff(t *testing.T) {
+	setStrictModel(t, false)
+	resetDowngrades(t)
+	oldQuotaFn := quotaResetFn
+	quotaResetFn = func(int64) (time.Time, bool) { return time.Time{}, false }
+	t.Cleanup(func() { quotaResetFn = oldQuotaFn })
+
+	a1 := addTestAccount(t, "wc-q1")
+	a2 := addTestAccount(t, "wc-q2")
+	neonThink := Models["gemini-4-neon-thinking"]
+	neonPlain := Models["gemini-4-neon"]
+
+	exclude := map[int64]bool{}
+	qErr := &ModelDowngradedError{
+		Requested: neonThink.Upstream,
+		Reason:    "processSession status 8: Resource has been exhausted (e.g. check quota).",
+		AccountID: a1,
+	}
+	if !retryOnAnotherAccount(&StreamResult{AccountID: a1}, qErr, neonThink, exclude) {
+		t.Fatal("WebChannel status 8 应触发换号重试")
+	}
+	if !exclude[a1] {
+		t.Fatal("被硬配额拒绝的账号应加入 exclude")
+	}
+	// strict_model=false 时仍应跳过因 status 8 冷却的账号 a1，只挑 a2。
+	for i := 0; i < 4; i++ {
+		a, _, err := pickAccountForModel(neonThink, nil)
+		if err != nil || a == nil || a.ID != a2 {
+			t.Fatalf("a1 在 status 8 冷却中，应挑 a2，得到 %v %v", a, err)
+		}
+	}
+	// 不同思考档不受影响
+	if cooling, _ := coolingAccountsFor(neonPlain, false); cooling[a1] {
+		t.Fatal("thinking 档的 status 8 冷却不应连坐非 thinking 档")
+	}
+	// 全池硬配额耗尽应报 429 ModelDowngradedError 而非回退匿名
+	markQuotaExhausted(a2, neonThink)
+	if a, _, err := pickAccountForModel(neonThink, nil); a != nil || err == nil {
+		t.Fatalf("全池 status 8 冷却应返回错误，得到 a=%v err=%v", a, err)
 	}
 }
 

@@ -591,7 +591,7 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	for try := 0; try < maxCookieTries; try++ {
 		next, nextErr := streamGenerateOnce(prompt, latest, mc, pending, onDelta, onReasoning, exclude)
 		var exhausted *ModelDowngradedError
-		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
+		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" && exhausted.Reason == "" {
 			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
 			var last *ModelDowngradedError
 			if errors.As(err, &last) {
@@ -1032,6 +1032,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// cookie 健康度只认 401/403，别的状态不算 cookie 的错，见 markCookieByStatus。
 	lastStatus := 0
 	xsrfRetried := false // XSRF 自愈只做一次，避免死循环
+	blRetried := false   // bl= 前端构建号过期（400/405）时同步重抓一次
 	t0 := time.Now()
 
 	tracker := &deltaTracker{}
@@ -1137,6 +1138,34 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 					setAuthUserHeaders(geminiHeaders, authUser)
 					geminiHeaders["x-goog-ext-525001261-jspb"] = modelHeader
 					geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
+					attempt--
+					continue
+				}
+			}
+			// WebChannel 下行返回 gRPC status 8（RESOURCE_EXHAUSTED）：这是当前账号在该模型上的
+			// 硬配额耗尽，不是代理或网络故障——立刻跳过同号重试，交由上层冷却当前号并换下一个健康账号。
+			if statusCode == 429 && useWC && cookieID > 0 && strings.HasPrefix(string(raw), "processSession status 8:") {
+				res, _ := attrib(nil)
+				res.TotalMs = time.Since(t0).Milliseconds()
+				res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+				requested := mc.Upstream
+				if requested == "" {
+					requested = "model"
+				}
+				return res, &ModelDowngradedError{
+					Requested: requested,
+					Reason:    truncate(string(raw), 200),
+					AccountID: cookieID,
+				}
+			}
+			// 前端发布新版本后旧 bl= 可能回 405（或非 XSRF 的 400）：同步重抓 /app 的 cfb2h 再试一次。
+			if !useWC && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
+				blRetried = true
+				oldBL := currentBL(proxyURL)
+				newBL := refreshBLSync(proxyURL)
+				if newBL != "" && newBL != oldBL {
+					endpoint = fmt.Sprintf("%s/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=%s&hl=en&_reqid=%d&rt=c",
+						geminiBase(authUser), newBL, reqid)
 					attempt--
 					continue
 				}
